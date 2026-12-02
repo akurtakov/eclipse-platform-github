@@ -1,0 +1,57 @@
+name: Review participation
+
+# Checks that every Eclipse Platform committer reviewed at least the minimum
+# number of PRs authored by someone else during a release cycle, and lists the
+# ones below it in an issue, see
+# https://github.com/eclipse-platform/.github/discussions/283
+
+on:
+  schedule:
+    # After each quarterly GA: reports the cycle that has just ended.
+    - cron: '0 6 20 3,6,9,12 *'
+  workflow_dispatch:
+    inputs:
+      cycle:
+        description: 'Release cycle (YYYY-MM), empty for the current or just finished one'
+        required: false
+        default: ''
+      minimum:
+        description: 'Minimum number of reviewed PRs authored by someone else'
+        required: false
+        default: '1'
+      mention:
+        description: '@-mention the committers in the issue (notifies them)'
+        type: boolean
+        default: false
+      dry-run:
+        description: 'Only write the report to the job summary, do not create an issue'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+      - name: Check review participation
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CYCLE: ${{ inputs.cycle }}
+          MINIMUM: ${{ inputs.minimum || '1' }}
+          MENTION: ${{ inputs.mention }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          args=(--minimum "$MINIMUM" --issue-repo "$GITHUB_REPOSITORY")
+          [ -n "$CYCLE" ] && args+=(--cycle "$CYCLE")
+          [ "$MENTION" = "true" ] && args+=(--mention)
+          [ "$DRY_RUN" = "true" ] && args+=(--dry-run)
+          python3 .github/scripts/review_participation.py "${args[@]}"
