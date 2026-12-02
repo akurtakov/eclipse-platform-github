@@ -233,7 +233,8 @@ def reviews_in_window(gh, repo, since, until):
 
 
 def opened_in_window(gh, repo, since, until):
-    """{author login (lower case): number of PRs opened in [since, until)} for one repository.
+    """{author login (lower case): creation times of the PRs opened in [since, until)}
+    for one repository.
 
     Listed rather than searched: a workflow's GITHUB_TOKEN only searches the
     repositories the workflow has access to."""
@@ -247,7 +248,7 @@ def opened_in_window(gh, repo, since, until):
                 return opened
             login = ((pr["author"] or {}).get("login") or "").lower()
             if login and created < until:
-                opened[login] = opened.get(login, 0) + 1
+                opened.setdefault(login, []).append(created)
         if not conn["pageInfo"]["hasNextPage"]:
             return opened
         cursor = conn["pageInfo"]["endCursor"]
@@ -266,8 +267,8 @@ def format_report(args, since, until, until_effective, repos, below, unmapped, t
         f"- Minimum: {args.minimum} reviewed PR(s) authored by someone else",
         f"- What counts: a submitted GitHub review (approve, request changes or comment) or a merge "
         f"of someone else's PR. Plain PR comments and activity on one's own PRs do not count.",
-        f"- Opened PRs: PRs the committer opened in the same repositories in the year up to "
-        f"{until_effective:%Y-%m-%d} ({until_effective - dt.timedelta(days=365):%Y-%m-%d} onwards).",
+        f"- Opened PRs: PRs the committer opened in the same repositories, in this release cycle "
+        f"and in the last year ({until_effective - dt.timedelta(days=365):%Y-%m-%d} to {until_effective:%Y-%m-%d}).",
         f"- Repositories: {', '.join(f'`{r}`' for r in repos)}",
         f"- Committers checked: {total}",
         "",
@@ -275,10 +276,10 @@ def format_report(args, since, until, until_effective, repos, below, unmapped, t
         "",
     ]
     if below:
-        lines.append("| Committer | GitHub | Reviewed PRs | Opened PRs |")
-        lines.append("|---|---|---|---|")
-        lines += [f"| {full_name} | {mention(login)} | {reviews} | {opened} |"
-                  for full_name, login, reviews, opened in below]
+        lines.append(f"| Committer | GitHub | Reviewed PRs | Opened PRs ({args.cycle} cycle) | Opened PRs (last year) |")
+        lines.append("|---|---|---|---|---|")
+        lines += [f"| {full_name} | {mention(login)} | {reviews} | {opened_cycle} | {opened_year} |"
+                  for full_name, login, reviews, opened_cycle, opened_year in below]
     else:
         lines.append("None. Thank you all!")
     if unmapped:
@@ -335,10 +336,13 @@ def main():
     year_ago = until_effective - dt.timedelta(days=365)
     opened = {}
     for repo in repos:
-        for login, count in opened_in_window(gh, repo, year_ago, until_effective).items():
-            opened[login] = opened.get(login, 0) + count
+        for login, created in opened_in_window(gh, repo, min(year_ago, since), until_effective).items():
+            opened.setdefault(login, []).extend(created)
 
-    below = [(full_name, login, len(reviewed.get(login, ())), opened.get(login, 0))
+    def opened_since(login, start):
+        return sum(1 for created in opened.get(login, ()) if created >= start)
+
+    below = [(full_name, login, len(reviewed.get(login, ())), opened_since(login, since), opened_since(login, year_ago))
              for _, full_name, login in people if login and len(reviewed.get(login, ())) < args.minimum]
     unmapped = [(user, full_name) for user, full_name, login in people if not login]
     body = format_report(args, since, until, until_effective, repos, below, unmapped, len(people))
