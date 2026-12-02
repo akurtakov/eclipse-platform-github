@@ -46,7 +46,7 @@ query($owner: String!, $name: String!, $cursor: String) {
     pullRequests(first: 50, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        id number createdAt updatedAt author { login } mergedAt mergedBy { login }
+        id number updatedAt author { login } mergedAt mergedBy { login }
         reviews(first: 100) {
           pageInfo { hasNextPage endCursor }
           nodes { author { login } submittedAt state }
@@ -55,6 +55,9 @@ query($owner: String!, $name: String!, $cursor: String) {
     }
   }
 }"""
+
+OPENED_QUERY = """
+query($q: String!) { search(query: $q, type: ISSUE, first: 0) { issueCount } }"""
 
 MORE_REVIEWS_QUERY = """
 query($id: ID!, $cursor: String) {
@@ -190,21 +193,18 @@ def list_repos(gh, org):
                   if not r.get("archived") and not r.get("private"))
 
 
-def activity_in_window(gh, repo, since, until):
-    """({reviewer login: set of PR numbers reviewed}, {author login: set of PR numbers opened})
-    for one repository, logins in lower case."""
+def reviews_in_window(gh, repo, since, until):
+    """{reviewer login (lower case): set of PR numbers} for one repository."""
     owner, name = repo.split("/")
-    reviewed, opened, cursor, prs = {}, {}, None, 0
+    reviewed, cursor, prs = {}, None, 0
     while True:
         conn = gh.graphql(PRS_QUERY, owner=owner, name=name, cursor=cursor)["repository"]["pullRequests"]
         for pr in conn["nodes"]:
             if parse_time(pr["updatedAt"]) < since:
                 log(f"{repo}: {prs} PRs updated in the window")
-                return reviewed, opened
+                return reviewed
             prs += 1
             author = ((pr["author"] or {}).get("login") or "").lower()
-            if author and since <= parse_time(pr["createdAt"]) < until:
-                opened.setdefault(author, set()).add(pr["number"])
             reviews, page = pr["reviews"]["nodes"], pr["reviews"]["pageInfo"]
             while page["hasNextPage"]:
                 more = gh.graphql(MORE_REVIEWS_QUERY, id=pr["id"], cursor=page["endCursor"])["node"]["reviews"]
@@ -221,8 +221,15 @@ def activity_in_window(gh, repo, since, until):
                 reviewed.setdefault(merger, set()).add(pr["number"])
         if not conn["pageInfo"]["hasNextPage"]:
             log(f"{repo}: {prs} PRs updated in the window")
-            return reviewed, opened
+            return reviewed
         cursor = conn["pageInfo"]["endCursor"]
+
+
+def opened_prs(gh, org, login, since, until):
+    """Number of PRs login opened in the organization in [since, until)."""
+    query = (f"org:{org} is:pr author:{login} "
+             f"created:{since:%Y-%m-%dT%H:%M:%SZ}..{until - dt.timedelta(seconds=1):%Y-%m-%dT%H:%M:%SZ}")
+    return gh.graphql(OPENED_QUERY, q=query)["search"]["issueCount"]
 
 
 # ---------------------------------------------------------------- report
@@ -238,7 +245,8 @@ def format_report(args, since, until, until_effective, repos, below, unmapped, t
         f"- Minimum: {args.minimum} reviewed PR(s) authored by someone else",
         f"- What counts: a submitted GitHub review (approve, request changes or comment) or a merge "
         f"of someone else's PR. Plain PR comments and activity on one's own PRs do not count.",
-        f"- Opened PRs: PRs the committer opened in the cycle, in the same repositories.",
+        f"- Opened PRs: PRs the committer opened in the organization in the year up to "
+        f"{until_effective:%Y-%m-%d} ({until_effective - dt.timedelta(days=365):%Y-%m-%d} onwards).",
         f"- Repositories: {', '.join(f'`{r}`' for r in repos)}",
         f"- Committers checked: {total}",
         "",
@@ -298,14 +306,14 @@ def main():
     log(f"{len(people)} committers in {args.project}")
 
     repos = list_repos(gh, args.org)
-    reviewed, opened = {}, {}
+    reviewed = {}
     for repo in repos:
-        repo_reviewed, repo_opened = activity_in_window(gh, repo, since, until_effective)
-        for result, found in ((reviewed, repo_reviewed), (opened, repo_opened)):
-            for login, prs in found.items():
-                result.setdefault(login, set()).update((repo, n) for n in prs)
+        for login, prs in reviews_in_window(gh, repo, since, until_effective).items():
+            reviewed.setdefault(login, set()).update((repo, n) for n in prs)
 
-    below = [(full_name, login, len(reviewed.get(login, ())), len(opened.get(login, ())))
+    year_ago = until_effective - dt.timedelta(days=365)
+    below = [(full_name, login, len(reviewed.get(login, ())),
+              opened_prs(gh, args.org, login, year_ago, until_effective))
              for _, full_name, login in people if login and len(reviewed.get(login, ())) < args.minimum]
     unmapped = [(user, full_name) for user, full_name, login in people if not login]
     body = format_report(args, since, until, until_effective, repos, below, unmapped, len(people))
