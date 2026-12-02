@@ -57,7 +57,14 @@ query($owner: String!, $name: String!, $cursor: String) {
 }"""
 
 OPENED_QUERY = """
-query($q: String!) { search(query: $q, type: ISSUE, first: 0) { issueCount } }"""
+query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: 100, after: $cursor, orderBy: {field: CREATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes { createdAt author { login } }
+    }
+  }
+}"""
 
 MORE_REVIEWS_QUERY = """
 query($id: ID!, $cursor: String) {
@@ -225,11 +232,25 @@ def reviews_in_window(gh, repo, since, until):
         cursor = conn["pageInfo"]["endCursor"]
 
 
-def opened_prs(gh, org, login, since, until):
-    """Number of PRs login opened in the organization in [since, until)."""
-    query = (f"org:{org} is:pr author:{login} "
-             f"created:{since:%Y-%m-%dT%H:%M:%SZ}..{until - dt.timedelta(seconds=1):%Y-%m-%dT%H:%M:%SZ}")
-    return gh.graphql(OPENED_QUERY, q=query)["search"]["issueCount"]
+def opened_in_window(gh, repo, since, until):
+    """{author login (lower case): number of PRs opened in [since, until)} for one repository.
+
+    Listed rather than searched: a workflow's GITHUB_TOKEN only searches the
+    repositories the workflow has access to."""
+    owner, name = repo.split("/")
+    opened, cursor = {}, None
+    while True:
+        conn = gh.graphql(OPENED_QUERY, owner=owner, name=name, cursor=cursor)["repository"]["pullRequests"]
+        for pr in conn["nodes"]:
+            created = parse_time(pr["createdAt"])
+            if created < since:
+                return opened
+            login = ((pr["author"] or {}).get("login") or "").lower()
+            if login and created < until:
+                opened[login] = opened.get(login, 0) + 1
+        if not conn["pageInfo"]["hasNextPage"]:
+            return opened
+        cursor = conn["pageInfo"]["endCursor"]
 
 
 # ---------------------------------------------------------------- report
@@ -245,7 +266,7 @@ def format_report(args, since, until, until_effective, repos, below, unmapped, t
         f"- Minimum: {args.minimum} reviewed PR(s) authored by someone else",
         f"- What counts: a submitted GitHub review (approve, request changes or comment) or a merge "
         f"of someone else's PR. Plain PR comments and activity on one's own PRs do not count.",
-        f"- Opened PRs: PRs the committer opened in the organization in the year up to "
+        f"- Opened PRs: PRs the committer opened in the same repositories in the year up to "
         f"{until_effective:%Y-%m-%d} ({until_effective - dt.timedelta(days=365):%Y-%m-%d} onwards).",
         f"- Repositories: {', '.join(f'`{r}`' for r in repos)}",
         f"- Committers checked: {total}",
@@ -312,8 +333,12 @@ def main():
             reviewed.setdefault(login, set()).update((repo, n) for n in prs)
 
     year_ago = until_effective - dt.timedelta(days=365)
-    below = [(full_name, login, len(reviewed.get(login, ())),
-              opened_prs(gh, args.org, login, year_ago, until_effective))
+    opened = {}
+    for repo in repos:
+        for login, count in opened_in_window(gh, repo, year_ago, until_effective).items():
+            opened[login] = opened.get(login, 0) + count
+
+    below = [(full_name, login, len(reviewed.get(login, ())), opened.get(login, 0))
              for _, full_name, login in people if login and len(reviewed.get(login, ())) < args.minimum]
     unmapped = [(user, full_name) for user, full_name, login in people if not login]
     body = format_report(args, since, until, until_effective, repos, below, unmapped, len(people))
