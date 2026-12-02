@@ -46,7 +46,7 @@ query($owner: String!, $name: String!, $cursor: String) {
     pullRequests(first: 50, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        id number updatedAt author { login } mergedAt mergedBy { login }
+        id number createdAt updatedAt author { login } mergedAt mergedBy { login }
         reviews(first: 100) {
           pageInfo { hasNextPage endCursor }
           nodes { author { login } submittedAt state }
@@ -190,18 +190,21 @@ def list_repos(gh, org):
                   if not r.get("archived") and not r.get("private"))
 
 
-def reviews_in_window(gh, repo, since, until):
-    """{reviewer login (lower case): set of PR numbers} for one repository."""
+def activity_in_window(gh, repo, since, until):
+    """({reviewer login: set of PR numbers reviewed}, {author login: set of PR numbers opened})
+    for one repository, logins in lower case."""
     owner, name = repo.split("/")
-    reviewed, cursor, prs = {}, None, 0
+    reviewed, opened, cursor, prs = {}, {}, None, 0
     while True:
         conn = gh.graphql(PRS_QUERY, owner=owner, name=name, cursor=cursor)["repository"]["pullRequests"]
         for pr in conn["nodes"]:
             if parse_time(pr["updatedAt"]) < since:
                 log(f"{repo}: {prs} PRs updated in the window")
-                return reviewed
+                return reviewed, opened
             prs += 1
             author = ((pr["author"] or {}).get("login") or "").lower()
+            if author and since <= parse_time(pr["createdAt"]) < until:
+                opened.setdefault(author, set()).add(pr["number"])
             reviews, page = pr["reviews"]["nodes"], pr["reviews"]["pageInfo"]
             while page["hasNextPage"]:
                 more = gh.graphql(MORE_REVIEWS_QUERY, id=pr["id"], cursor=page["endCursor"])["node"]["reviews"]
@@ -218,7 +221,7 @@ def reviews_in_window(gh, repo, since, until):
                 reviewed.setdefault(merger, set()).add(pr["number"])
         if not conn["pageInfo"]["hasNextPage"]:
             log(f"{repo}: {prs} PRs updated in the window")
-            return reviewed
+            return reviewed, opened
         cursor = conn["pageInfo"]["endCursor"]
 
 
@@ -235,6 +238,7 @@ def format_report(args, since, until, until_effective, repos, below, unmapped, t
         f"- Minimum: {args.minimum} reviewed PR(s) authored by someone else",
         f"- What counts: a submitted GitHub review (approve, request changes or comment) or a merge "
         f"of someone else's PR. Plain PR comments and activity on one's own PRs do not count.",
+        f"- Opened PRs: PRs the committer opened in the cycle, in the same repositories.",
         f"- Repositories: {', '.join(f'`{r}`' for r in repos)}",
         f"- Committers checked: {total}",
         "",
@@ -242,9 +246,10 @@ def format_report(args, since, until, until_effective, repos, below, unmapped, t
         "",
     ]
     if below:
-        lines.append("| Committer | GitHub | Reviewed PRs |")
-        lines.append("|---|---|---|")
-        lines += [f"| {full_name} | {mention(login)} | {count} |" for full_name, login, count in below]
+        lines.append("| Committer | GitHub | Reviewed PRs | Opened PRs |")
+        lines.append("|---|---|---|---|")
+        lines += [f"| {full_name} | {mention(login)} | {reviews} | {opened} |"
+                  for full_name, login, reviews, opened in below]
     else:
         lines.append("None. Thank you all!")
     if unmapped:
@@ -293,12 +298,14 @@ def main():
     log(f"{len(people)} committers in {args.project}")
 
     repos = list_repos(gh, args.org)
-    reviewed = {}
+    reviewed, opened = {}, {}
     for repo in repos:
-        for login, prs in reviews_in_window(gh, repo, since, until_effective).items():
-            reviewed.setdefault(login, set()).update((repo, n) for n in prs)
+        repo_reviewed, repo_opened = activity_in_window(gh, repo, since, until_effective)
+        for result, found in ((reviewed, repo_reviewed), (opened, repo_opened)):
+            for login, prs in found.items():
+                result.setdefault(login, set()).update((repo, n) for n in prs)
 
-    below = [(full_name, login, len(reviewed.get(login, ())))
+    below = [(full_name, login, len(reviewed.get(login, ())), len(opened.get(login, ())))
              for _, full_name, login in people if login and len(reviewed.get(login, ())) < args.minimum]
     unmapped = [(user, full_name) for user, full_name, login in people if not login]
     body = format_report(args, since, until, until_effective, repos, below, unmapped, len(people))
